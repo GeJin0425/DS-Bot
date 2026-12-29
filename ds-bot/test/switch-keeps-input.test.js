@@ -699,6 +699,141 @@ test('an earlier part is stopped only after its tasks moved to the fresh part', 
   assert.deepEqual(order, [['move', 'b', 's1'], ['archive', 'b']])
 })
 
+// Runs one Agent's turns the way dsh-agent-loop does: input that arrives during maintenance
+// starts a turn right after it, a turn claims its input before `agent/pre-step`, a turn DS Bot
+// takes over ends without reading the inbox again, and archiving with `stopActivity` clears
+// the inbox and drops whatever an unfinished step had claimed.
+function driveTurns(host, id, { beforePreStep = async () => {} } = {}) {
+  const agent = host.agentOf(id)
+  const { nextStep, nextTurn } = agent.inbox
+  const lost = []
+  const claimed = []
+  let maintaining = false
+  let woken = false
+  let stopped = false
+  let activity = Promise.resolve()
+  const turn = () => {
+    const batch = [...nextStep.splice(0), ...nextTurn.splice(0, 1)]
+    claimed.push(...batch.map(text))
+    activity = (async () => {
+      await beforePreStep()
+      if (stopped) { lost.push(...batch.map(text)); return }
+      await host.preStep(id, batch, 1)
+    })()
+  }
+  agent.whenIdle = () => activity
+  agent.runMaintenance = async (job) => {
+    maintaining = true
+    try { return await job(AbortSignal.timeout(60_000)) } finally {
+      maintaining = false
+      if (woken && nextStep.length + nextTurn.length > 0) turn()
+    }
+  }
+  const archive = host.ctx.workspaceRegistry.archiveSession
+  host.ctx.workspaceRegistry.archiveSession = async (sessionId, options) => {
+    if (sessionId === id) {
+      stopped = true
+      lost.push(...[...nextStep.splice(0), ...nextTurn.splice(0)].map(text))
+    }
+    return archive(sessionId, options)
+  }
+  const arrive = (...messages) => {
+    nextTurn.push(...messages)
+    if (maintaining) woken = true
+    else turn()
+  }
+  return { arrive, lost, claimed }
+}
+const delivered = (host, id) => host.agentOf(id).calls
+  .filter(([kind, message]) => kind === 'followup' && message.source?.role !== 'handoff')
+  .map(([, message]) => text(message))
+
+test('input that arrives while the fresh part starts goes on there before the old part is archived (#4875)', async (t) => {
+  const host = await start({ services })
+  t.after(host.stop)
+  // The turn that would claim the late input is still preparing when the archive comes.
+  const b = driveTurns(host, 'b', { beforePreStep: settle })
+  const { resolveAgent } = host.ctx.sessionController
+  let arrived = false
+  host.ctx.sessionController.resolveAgent = async (sessionId) => {
+    // The move is saved and what the old part held is already read.
+    if (sessionId === 's1' && !arrived && host.state().bots.b.sessionId === 's1') {
+      arrived = true
+      await settle()
+      b.arrive(said('m2', 'one more thing', 'e2'))
+    }
+    return resolveAgent(sessionId)
+  }
+  await moveWriter(host, [said('m1', 'Now build it', 'e1')])
+  await until(() => host.archived.length === 1 && Object.keys(host.state().switching).length === 0)
+  assert.equal(arrived, true)
+  assert.deepEqual(b.lost, [])
+  assert.deepEqual(delivered(host, 's1'), ['Now build it', 'one more thing'])
+  assert.deepEqual(b.claimed, [], 'no turn starts in the part that moved on')
+})
+
+test('the old part is archived only after the turn that claimed late input hands it on (#4875)', async (t) => {
+  const host = await start({ services })
+  t.after(host.stop)
+  let release
+  const preparing = new Promise(resolve => { release = resolve })
+  const b = driveTurns(host, 'b', { beforePreStep: () => preparing })
+  const moveSchedules = host.rt.moveSchedules
+  let arrived = false
+  host.rt.moveSchedules = async (...args) => {
+    if (!arrived) {
+      arrived = true
+      // One turn claims one queued prompt; the second stays in the inbox when it ends.
+      b.arrive(said('m2', 'first late', 'e2'), said('m3', 'second late', 'e3'))
+    }
+    return moveSchedules(...args)
+  }
+  await moveWriter(host, [said('m1', 'Now build it', 'e1')])
+  await until(() => arrived)
+  await settle()
+  assert.deepEqual(b.claimed, ['first late'])
+  assert.deepEqual(host.archived, [], 'the claimed input is not handed on yet')
+  release()
+  await until(() => host.archived.length === 1 && Object.keys(host.state().switching).length === 0)
+  assert.deepEqual(b.lost, [])
+  assert.deepEqual(delivered(host, 's1'), ['Now build it', 'first late', 'second late'])
+})
+
+test('a turn that does not end keeps the old part for the retry, which hands its input on (#4875)', async (t) => {
+  const host = await start({ services })
+  t.after(host.stop)
+  host.rt.dispatchActivationTimeoutMs = 50
+  let release
+  const preparing = new Promise(resolve => { release = resolve })
+  const b = driveTurns(host, 'b', { beforePreStep: () => preparing })
+  const moveSchedules = host.rt.moveSchedules
+  let arrived = false
+  host.rt.moveSchedules = async (...args) => {
+    if (!arrived) { arrived = true; b.arrive(said('m2', 'first late', 'e2'), said('m3', 'second late', 'e3')) }
+    return moveSchedules(...args)
+  }
+  await moveWriter(host, [])
+  await until(() => host.warnings.some(line => line.includes('did not end its turn')))
+  await until(() => host.rt.isSwitchingPart('b') === false)
+  assert.deepEqual(host.archived, [])
+  assert.deepEqual(Object.keys(host.state().switching), ['b'])
+
+  // A retry that finds the turn still running keeps waiting too.
+  await host.rt.heldBack()
+  assert.deepEqual(host.archived, [])
+  assert.deepEqual(Object.keys(host.state().switching), ['b'])
+
+  host.rt.dispatchActivationTimeoutMs = 5000
+  const retry = host.rt.heldBack()
+  await settle()
+  release()
+  await retry
+  assert.deepEqual(host.archived, [['b', { stopActivity: true }]])
+  assert.deepEqual(b.lost, [])
+  assert.deepEqual(delivered(host, 's1'), ['first late', 'second late'], 'in the order they arrived')
+  assert.deepEqual(host.state().switching, {})
+})
+
 test('a part switch carries a reminder arriving from a pruned task', async (t) => {
   const reminder = { id: 'reminder', status: 'active', target: { kind: 'session', sessionId: 'pruned' } }
   const editStarted = Promise.withResolvers()

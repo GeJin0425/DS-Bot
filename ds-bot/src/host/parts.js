@@ -3978,6 +3978,43 @@ export function install(rt) {
     if (flushNeeded) await ctx.sessions.flush(agent.session)
   }
 
+  // A turn that starts in a part that moved on claims its input before `agent/pre-step` can
+  // hand it on, and it ends without reading the inbox again. Archiving with `stopActivity`
+  // cancels that claim and clears the inbox, so the input would be in neither part. Before
+  // the archive, let the turn end and hand on whatever still waits (#4875).
+  async function handOnLateInput(agent, owner) {
+    const handled = new Set()
+    for (;;) {
+      await turnEnded(agent)
+      const waiting = [...agent.inbox.nextStep, ...agent.inbox.nextTurn].filter(message => !handled.has(message.id))
+      if (waiting.length === 0) return
+      const target = threadTargetOf(agent.id, owner)
+      if (target === undefined || target === agent.id) return
+      const recordToolHistoryRecovery = toolHistoryRecovered.has(target)
+      if (recordToolHistoryRecovery) registerToolHistoryRecoveryMessages(target, waiting)
+      const heldOrigins = new Map(waiting.map(message => [message, agent.id]))
+      await forward(owner, waiting, target, { recordToolHistoryRecovery, heldOrigins })
+      for (const message of waiting) handled.add(message.id)
+      removeForMove(agent, waiting)
+    }
+  }
+
+  // Bounded: the caller keeps the part for the retry pass instead of waiting forever.
+  async function turnEnded(agent) {
+    const { activationTimeoutMs } = partActivationOptions()
+    let timer
+    try {
+      await Promise.race([
+        agent.whenIdle?.(),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`earlier part ${agent.id} did not end its turn within ${activationTimeoutMs}ms`)), activationTimeoutMs)
+        }),
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   // The plugin's own fiber is disposed (a reload, or DSH closing): every service
   // lookup fails with the same inactive-context error, and logging through rt.warn
   // would fail the same way, so an unloaded failure is noted once at info instead.
@@ -5176,6 +5213,8 @@ export function install(rt) {
         }
         try {
           const agent = await rt.resolveAgent(entry.sessionId, partActivationOptions())
+          // Input a running turn already claimed came first; let that turn hand it on first.
+          await turnEnded(agent)
           if (switches.has(entry.sessionId)) {
             entry.active = true
             blockedIdx = i
@@ -5496,7 +5535,7 @@ export function install(rt) {
         for (const entry of locked) activeHeldSources.delete(entry.sessionId)
       }
 
-      for (const { sessionId, owner, sourceMissing, sourceArchived } of ready) {
+      for (const { sessionId, owner, sourceMissing, sourceArchived, agent } of ready) {
         try {
           // If the destination switched, started switching, or stalled on a same-part
           // switch while handoff/forward ran, defer silent-note/schedule migration and
@@ -5543,6 +5582,7 @@ export function install(rt) {
             stopActivity: true,
             resolveTarget: () => threadTargetOf(sessionId, owner),
           })
+          if (agent !== undefined && owner.contentBlocked !== true) await handOnLateInput(agent, owner)
           // All handoffs, held inputs, silent notes, and schedules are now safely on `target`;
           // if only archival fails below, downgrade the marker to `archiveOnly` so it never
           // blocks coordination recovery or falsely reports a conversation rollover stall.
@@ -6099,22 +6139,34 @@ export function install(rt) {
         ...(job.botId !== undefined ? { botId: job.botId } : {}),
         ...(job.roomId !== undefined ? { roomId: job.roomId } : {}),
       })
-      await ctx.workspaceRegistry.archiveSession(agent.id, { stopActivity: true })
-        .then(() => {
-          finishMove?.()
-          rt.forgetLocalAgentSession?.(agent.id)
-          rt.releaseSession?.(agent.id, { reason: 'part-switched' })
+      // A content-blocked part keeps its input to itself: that input is what was refused.
+      if (job.contentBlocked !== true) {
+        await handOnLateInput(agent, job).catch((error) => {
+          if (unloaded(error)) throw error
+          job.kept = true
+          job.error = error
+          rt.warn('ds-bot: earlier part %s not archived: %s', agent.id, error)
         })
-        .catch(error => {
-          if (isSessionArchiveTerminal(agent.id, error)) {
+      }
+      // Also set by a turn that could not hand its input on. The retry pass hands it on and archives.
+      if (job.kept !== true) {
+        await ctx.workspaceRegistry.archiveSession(agent.id, { stopActivity: true })
+          .then(() => {
             finishMove?.()
             rt.forgetLocalAgentSession?.(agent.id)
             rt.releaseSession?.(agent.id, { reason: 'part-switched' })
-            return
-          }
-          job.kept = true
-          rt.warn('ds-bot: earlier part %s not archived: %s', agent.id, error)
-        })
+          })
+          .catch(error => {
+            if (isSessionArchiveTerminal(agent.id, error)) {
+              finishMove?.()
+              rt.forgetLocalAgentSession?.(agent.id)
+              rt.releaseSession?.(agent.id, { reason: 'part-switched' })
+              return
+            }
+            job.kept = true
+            rt.warn('ds-bot: earlier part %s not archived: %s', agent.id, error)
+          })
+      }
       // #732: the part switch itself succeeded once the fresh part exists and carries
       // the input — even when archiving the old part failed transiently (the kept-part
       // retry archives it later), which is exactly the degraded path where external
@@ -6953,15 +7005,23 @@ export function install(rt) {
     }
     removeForMove(agent, held)
     job.carriedIds.clear()
-    // Input the old part claimed while the rest moved goes on after it.
-    for (let late = job.carry.splice(0); late.length > 0; late = job.carry.splice(0)) {
+    // Input the old part claimed, or that reached its inbox, while the rest moved goes on
+    // after it. No turn can start here, so nobody else reads that inbox before the archive.
+    const moved = new Set(held.map(message => message.id))
+    for (;;) {
+      const claimed = job.carry.splice(0)
+      const waiting = [...agent.inbox.nextStep, ...agent.inbox.nextTurn].filter(message => !moved.has(message.id))
+      const late = [...claimed, ...waiting]
+      if (late.length === 0) break
       const lateTarget = threadTargetOf(agent.id, job)
       if (job.toolHistoryRepair === true) registerToolHistoryRecoveryMessages(lateTarget, late)
       await forward(job, late, lateTarget, { recordToolHistoryRecovery: job.toolHistoryRepair === true }).catch((error) => {
         job.kept = true
-        try { restore(agent, late) } catch {}
+        try { restore(agent, claimed) } catch {}
         throw error
       })
+      for (const message of waiting) moved.add(message.id)
+      removeForMove(agent, waiting)
     }
     if (job.manualClean) {
       ctx.logger.info('ds-bot: %s%s started a clean part on request (part %d at %d tokens)%s', name, bot !== undefined && room !== undefined ? ` in ${room.name}` : '', number + 1, tokens ?? -1, folder === undefined ? '' : `; now works in ${folder}`)
