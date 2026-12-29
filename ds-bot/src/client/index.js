@@ -620,6 +620,12 @@ export function apply(ctx) {
   }
   const lostSession = (target) => (roster.getSnapshot().bots ?? []).some(bot => bot.sessionMissing === target)
   const show = listedOpener({ list: ctx.sessions.list, refresh: () => Promise.resolve(ctx.sessions.refresh?.()).catch(quietly('refresh sessions')), open: (target) => { expected = target; ctx.uiWorkspace.openSession(target) }, current: mainView, begin: beginOpening, done: endOpening, fail: failOpening, gone: lostSession })
+  // DSH closes its global panel (scheduled tasks, plugins) only when the main Session
+  // changes. The chat under the panel is still the main Session, so opening it again is a
+  // no-op for `show` and the panel would stay on top.
+  const leaveShellPanel = () => {
+    if (ctx.layout.panelInfo?.getSnapshot().activePanelId) ctx.layout.selectPanel(null)
+  }
   const nav = createNavigationActions({
     call,
     after,
@@ -747,6 +753,7 @@ export function apply(ctx) {
           ? { ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, groupActivity: null, inbox: false, inboxTarget: fromInbox ? target : null }
           : state))
         setPlain(false)
+        leaveShellPanel()
         show(target)
         const jump = messageJumpTarget(id, message)
         const seq = nav.actions.navSeq()
@@ -775,6 +782,7 @@ export function apply(ctx) {
         const fromInbox = ui.getSnapshot().inbox === true
         ui.set(state => ({ ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, groupActivity: null, inbox: false, inboxTarget: fromInbox ? sessionId : null, details: null, view: 'details', renaming: false, tab: null, task: null, taskDeck: null, voice: null }))
         setPlain(true)
+        leaveShellPanel()
         show(sessionId)
       },
       // Agent mode hands the surface back to the shell; everything open on the Bot
@@ -1157,7 +1165,6 @@ export function apply(ctx) {
     },
     openSession: (id) => {
       actions.closeSettings()
-      if (ctx.layout.panelInfo?.getSnapshot().activePanelId) ctx.layout.selectPanel(null)
       actions.openSession(id)
     },
   }), 'ds-bot: approval notifications')

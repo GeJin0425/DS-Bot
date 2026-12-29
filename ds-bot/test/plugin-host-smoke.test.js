@@ -309,6 +309,7 @@ async function createStrictClientHost(t, {
     commandsRegistered: [],
     themeOverrides: [],
     fiberErrors: [],
+    sidebarToggles: 0,
   }
 
   // Capture failed child fibers (`FiberState.FAILED === 3`) and Cordis logger errors so
@@ -351,6 +352,7 @@ async function createStrictClientHost(t, {
     { id: 'settings.open', label: 'Open settings', binding: { code: 'Comma', modifiers: ['primary'] }, keys: ['⌘', ','] },
   ])
   const sidebarRightMountedStore = observable(true)
+  const layoutPanelStore = observable({ activePanelId: null })
   const workspacesListStore = observable({ items: [{ workspaceId: 'ws-1', sessionIds: ['bot-main', 'bot-helper'] }] })
 
   const chatSnapshots = new Map()
@@ -396,7 +398,8 @@ async function createStrictClientHost(t, {
 
   class MockUiWorkspaceService extends Service {
     constructor(ctx) { super(ctx, 'uiWorkspace') }
-    openSession(id) { calls.openedSessions.push(id) }
+    // DSH's openSession reveals the conversation: it closes a global panel over it.
+    openSession(id) { calls.openedSessions.push(id); layoutPanelStore.set({ activePanelId: null }) }
   }
 
   class MockUiConversationService extends Service {
@@ -529,8 +532,9 @@ async function createStrictClientHost(t, {
 
   class MockLayoutService extends Service {
     constructor(ctx) { super(ctx, 'layout') }
-    selectPanel() {}
-    toggleSidebar() {}
+    get panelInfo() { return layoutPanelStore }
+    selectPanel(id) { layoutPanelStore.set({ activePanelId: id }) }
+    toggleSidebar() { calls.sidebarToggles += 1 }
   }
 
   class MockLocaleService extends Service {
@@ -786,6 +790,7 @@ async function createStrictClientHost(t, {
     sessionList,
     sessionStatusStore,
     sidebarRightMountedStore,
+    layoutPanelStore,
     connectionStateStore,
     shortcutsCatalogStore,
     mountSessionStatus,
@@ -1003,6 +1008,42 @@ test('Classic Agent mode keeps Bot questions answerable without taking over the 
     assert.deepEqual(host.calls.fiberErrors, [])
   } finally {
     act(() => root.unmount())
+    await fiber.dispose()
+    dispose()
+  }
+})
+
+test('opening a chat from the sidebar leaves the DSH schedules panel, also for the chat already underneath (#4854)', async (t) => {
+  const { window, dispose } = installDomGlobals(t)
+  const host = await createStrictClientHost(t, { splitDotted: true })
+  const built = loadBuiltClientBundle(window)
+  const fiber = await host.root.plugin({ name: 'ds-bot', inject: built.inject, apply: built.apply })
+  const panel = () => host.layoutPanelStore.getSnapshot().activePanelId
+  try {
+    await delay(40)
+    const { actions } = host.slots.entries('sidebar.workspaces')[0].options.inject()
+
+    // bot-main stays the main Session while the panel covers it, so DSH is never asked to open it.
+    actions.selectPanel('schedules')
+    assert.equal(panel(), 'schedules')
+    const toggles = host.calls.sidebarToggles
+    actions.openSession('bot-main')
+    assert.equal(panel(), null, 'the chat under the panel comes back')
+    assert.deepEqual(host.calls.openedSessions, [], 'the Session on screen is not opened a second time')
+    assert.equal(host.calls.sidebarToggles, toggles, 'the sidebar keeps its state')
+
+    actions.selectPanel('schedules')
+    actions.openAgentSession('bot-main')
+    assert.equal(panel(), null, 'the Agent session under the panel comes back too')
+
+    for (const id of ['bot-helper', 'room-1']) {
+      actions.selectPanel('schedules')
+      actions.openSession(id)
+      assert.equal(panel(), null, `${id} replaces the panel`)
+      assert.equal(host.calls.openedSessions.at(-1), id)
+    }
+    assert.deepEqual(host.calls.fiberErrors, [])
+  } finally {
     await fiber.dispose()
     dispose()
   }

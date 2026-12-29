@@ -2351,7 +2351,7 @@ test('hasOpenDshDrawer, isDshDrawerLayout, and setSurface ordering handle open/c
   const indexSrc = readFileSync(new URL('../src/client/index.js', import.meta.url), 'utf8')
   const agentToggleIdx = indexSrc.indexOf("if (mode === 'agent' && window.innerWidth >= DSH_NARROW && frame.getSnapshot().collapsed === true) ctx.layout.toggleSidebar()")
   const botDrawerIdx = indexSrc.indexOf('if (hasOpenDshDrawer()) ctx.layout.toggleSidebar()')
-  const selectPanelIdx = indexSrc.indexOf('if (ctx.layout.panelInfo?.getSnapshot().activePanelId) ctx.layout.selectPanel(null)')
+  const selectPanelIdx = indexSrc.indexOf('if (ctx.layout.panelInfo?.getSnapshot().activePanelId) ctx.layout.selectPanel(null)', agentToggleIdx)
   assert.ok(agentToggleIdx > 0, 'setSurface(agent) must require strict collapsed === true')
   assert.ok(botDrawerIdx > agentToggleIdx && selectPanelIdx > botDrawerIdx, 'setSurface(bot) must check hasOpenDshDrawer() before selectPanel(null)')
 })

@@ -146553,6 +146553,9 @@ ${rules.join("\n")}` : rules.join("\n");
     expected2 = target;
     ctx.uiWorkspace.openSession(target);
   }, current: mainView, begin: beginOpening, done: endOpening, fail: failOpening, gone: lostSession });
+  const leaveShellPanel = () => {
+    if (ctx.layout.panelInfo?.getSnapshot().activePanelId) ctx.layout.selectPanel(null);
+  };
   const nav = createNavigationActions({
     call,
     after,
@@ -146665,6 +146668,7 @@ ${rules.join("\n")}` : rules.join("\n");
       openTeamSession: ({ id, target, fromInbox, message }) => {
         ui.set((state) => state.newChat || state.exchange || state.menu || state.palette || state.groupSearch || state.groupActivity || state.inbox || state.inboxTarget ? { ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, groupActivity: null, inbox: false, inboxTarget: fromInbox ? target : null } : state);
         setPlain(false);
+        leaveShellPanel();
         show2(target);
         const jump = messageJumpTarget(id, message);
         const seq = nav.actions.navSeq();
@@ -146690,6 +146694,7 @@ ${rules.join("\n")}` : rules.join("\n");
         const fromInbox = ui.getSnapshot().inbox === true;
         ui.set((state) => ({ ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, groupActivity: null, inbox: false, inboxTarget: fromInbox ? sessionId : null, details: null, view: "details", renaming: false, tab: null, task: null, taskDeck: null, voice: null }));
         setPlain(true);
+        leaveShellPanel();
         show2(sessionId);
       },
       // Agent mode hands the surface back to the shell; everything open on the Bot
@@ -147062,7 +147067,6 @@ ${rules.join("\n")}` : rules.join("\n");
     },
     openSession: (id) => {
       actions.closeSettings();
-      if (ctx.layout.panelInfo?.getSnapshot().activePanelId) ctx.layout.selectPanel(null);
       actions.openSession(id);
     }
   }), "ds-bot: approval notifications");
