@@ -207,7 +207,7 @@ function sampleRosterPayload() {
   }
 }
 
-function installDomGlobals(t, { statePayload = sampleRosterPayload(), dsBotApp } = {}) {
+function installDomGlobals(t, { statePayload = sampleRosterPayload(), dsBotApp, answers = {} } = {}) {
   const dom = new JSDOM(
     '<!doctype html><html><head><title>DSH</title></head><body><div data-frame><div id="root"></div></div></body></html>',
     { url: 'http://localhost:3000/' },
@@ -228,6 +228,7 @@ function installDomGlobals(t, { statePayload = sampleRosterPayload(), dsBotApp }
     if (endpoint === 'state') value = statePayload
     else if (endpoint === 'update-check') value = { available: false, phase: 'idle' }
     else if (endpoint === 'changes-check') value = false
+    else if (Object.hasOwn(answers, endpoint)) value = answers[endpoint]
     return {
       ok: true,
       status: 200,
@@ -411,7 +412,11 @@ async function createStrictClientHost(t, {
         openTurn: entry.openTurn,
       }
     }
-    imageUrl(_sessionId, attachment) { return `blob:mock/${attachment?.id ?? 'img'}` }
+    // DSH resolves a durable attachment reference here and refuses anything else.
+    async imageUrl(_sessionId, attachment) {
+      if (!/^sha256:[a-f0-9]{64}$/.test(String(attachment?.attachmentId))) throw new Error('Attachment reference is invalid.')
+      return `blob:mock/${attachment.attachmentId}`
+    }
   }
 
   class MockUiSessionService extends Service {
@@ -1336,6 +1341,62 @@ test('built client.js also activates cleanly on DSH 0.2.2-rc.5 host without dott
       await host.root.fiber.dispose()
       domEnv.dispose()
     }
+  }
+})
+
+test('a show_view card draws a workspace image from its path (#4874)', async (t) => {
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 255])
+  const statePayload = sampleRosterPayload()
+  statePayload.views = {
+    'bot-main': {
+      id: 'view-1',
+      title: 'Preview',
+      view: {
+        type: 'stack',
+        children: [
+          { type: 'image', src: 'scratch/sample.png', alt: 'sample preview' },
+          { type: 'confirm', id: 'ok' },
+        ],
+      },
+    },
+  }
+  const { window, document, apiCalls, dispose } = installDomGlobals(t, {
+    statePayload,
+    answers: { 'markdown-image': { mime: 'image/png', bytes: png.toString('base64'), size: png.length } },
+  })
+  const made = []
+  const originalCreate = URL.createObjectURL
+  URL.createObjectURL = (blob) => { made.push(blob); return `blob:workspace/${made.length}` }
+  const host = await createStrictClientHost(t, { splitDotted: true })
+  const built = loadBuiltClientBundle(window)
+  const fiber = await host.root.plugin({ name: 'ds-bot', inject: built.inject, apply: built.apply })
+  const center = document.createElement('main')
+  center.setAttribute('data-conversation-content', '')
+  center.innerHTML = '<div data-chat-flow></div><div data-composer-seat><div id="input-dock"></div></div>'
+  document.body.append(center)
+  const flow = center.querySelector('[data-chat-flow]')
+  const root = createRoot(center.querySelector('#input-dock'))
+  try {
+    await delay(40)
+    const tail = host.slots.entries('conversation.input.dock').find(entry => entry.options.id === 'bot-tail')
+    await act(async () => { root.render(h(tail.component, buildSlotProps(host, tail, { sessionId: 'bot-main' }).props)) })
+    await act(async () => { await delay(20) })
+
+    assert.deepEqual(
+      apiCalls.filter(call => call.endpoint === 'markdown-image').map(call => call.payload),
+      [{ sessionId: 'bot-main', path: 'scratch/sample.png' }],
+      'the host reads the file for the session that drew the card',
+    )
+    assert.equal(flow.querySelector('.dvui-image-fallback'), null, 'the alt text placeholder is gone')
+    assert.equal(flow.querySelector('.dvui-image-img')?.getAttribute('src'), 'blob:workspace/1')
+    assert.equal(made[0].type, 'image/png')
+    assert.deepEqual(Buffer.from(await made[0].arrayBuffer()), png, 'the bytes arrive unchanged')
+    assert.deepEqual(host.calls.fiberErrors, [])
+  } finally {
+    act(() => root.unmount())
+    await fiber.dispose()
+    URL.createObjectURL = originalCreate
+    dispose()
   }
 })
 

@@ -32,6 +32,7 @@ import { TeamSidebar, YouAvatar, AccountLauncher, FooterAccount, BrandMark, Bran
 import { installSettingsShell, SETTINGS_SHELL_CSS } from './settings-shell.js'
 import { frameLayout, DSH_NARROW } from './frame-layout.js'
 import { hasOpenDshDrawer, installFrameWatch } from './frame-watch.js'
+import { readWorkspaceImage } from './workspace-image-reader.js'
 import { HeaderPill, InlineCleanHistory } from './header.js'
 import { watchAgentTerminals } from './agent-terminals.js'
 import { ComposerPlus, ComposerVoice, DraftKeeper, menuIcons } from './composer.js'
@@ -1071,23 +1072,10 @@ export function apply(ctx) {
     },
   })
 
-  // Workspace-relative Image() nodes in Deep View read session files through DSH's image URL.
   ctx.effect(() => {
-    const reader = async (sessionId, src, _opts, signal) => {
-      try {
-        const url = await ctx.uiConversation.imageUrl(sessionId, { path: src })
-        if (!url) return { ok: false }
-        const res = await fetch(url, signal ? { signal } : undefined)
-        if (!res.ok) return { ok: false }
-        const buf = await res.arrayBuffer()
-        return { ok: true, value: { data: new Uint8Array(buf) } }
-      } catch {
-        return { ok: false }
-      }
-    }
-    setWorkspaceImageReader(reader)
+    setWorkspaceImageReader(readWorkspaceImage)
     return () => {
-      if (getWorkspaceImageReader() === reader) setWorkspaceImageReader(undefined)
+      if (getWorkspaceImageReader() === readWorkspaceImage) setWorkspaceImageReader(undefined)
     }
   }, 'ds-bot: deep-view workspace image reader')
 

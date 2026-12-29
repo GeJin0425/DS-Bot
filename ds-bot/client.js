@@ -125837,6 +125837,23 @@ function installFrameWatch(frame3) {
   };
 }
 
+// src/client/workspace-image-reader.js
+function decodeBase64(data) {
+  const binary2 = atob(data);
+  const bytes = new Uint8Array(binary2.length);
+  for (let i = 0; i < binary2.length; i += 1) bytes[i] = binary2.charCodeAt(i);
+  return bytes;
+}
+async function readWorkspaceImage(sessionId, src, _opts, signal, request2 = call) {
+  try {
+    const bytes = (await request2("markdown-image", { sessionId, path: src }, signal))?.bytes;
+    if (typeof bytes !== "string" || bytes === "") return { ok: false };
+    return { ok: true, value: { data: decodeBase64(bytes) } };
+  } catch {
+    return { ok: false };
+  }
+}
+
 // src/client/goal.js
 var import_react132 = require("react");
 init_icons();
@@ -139790,7 +139807,7 @@ function useHostBase(tab, revision, wanted, request2 = (body) => call("side-app-
 }
 var IMAGE_MIMES = /* @__PURE__ */ new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"]);
 var IMAGE_MAX_BYTES = 4 * 1024 * 1024;
-function decodeBase64(data) {
+function decodeBase642(data) {
   const binary2 = atob(data);
   const bytes = new Uint8Array(binary2.length);
   for (let i = 0; i < binary2.length; i += 1) bytes[i] = binary2.charCodeAt(i);
@@ -139801,7 +139818,7 @@ async function fetchImage(tab, path2, known, request2 = (body) => call("side-app
   if (answer?.kind === "unchanged") return { kind: "unchanged" };
   const mime = String(answer?.mime ?? "").toLowerCase();
   if (answer?.kind !== "bytes" || !IMAGE_MIMES.has(mime) || typeof answer.data !== "string") throw Object.assign(new Error("unexpected answer"), { code: "bot/invalid" });
-  const bytes = decodeBase64(answer.data);
+  const bytes = decodeBase642(answer.data);
   if (bytes.length > IMAGE_MAX_BYTES) throw Object.assign(new Error("too large"), { code: "bot/too-large" });
   return { kind: "image", blob: new Blob([bytes], { type: mime }), revision: String(answer.revision ?? ""), mime };
 }
@@ -146983,21 +147000,9 @@ ${rules.join("\n")}` : rules.join("\n");
     }
   });
   ctx.effect(() => {
-    const reader = async (sessionId, src, _opts, signal) => {
-      try {
-        const url = await ctx.uiConversation.imageUrl(sessionId, { path: src });
-        if (!url) return { ok: false };
-        const res = await fetch(url, signal ? { signal } : void 0);
-        if (!res.ok) return { ok: false };
-        const buf = await res.arrayBuffer();
-        return { ok: true, value: { data: new Uint8Array(buf) } };
-      } catch {
-        return { ok: false };
-      }
-    };
-    setWorkspaceImageReader(reader);
+    setWorkspaceImageReader(readWorkspaceImage);
     return () => {
-      if (getWorkspaceImageReader() === reader) setWorkspaceImageReader(void 0);
+      if (getWorkspaceImageReader() === readWorkspaceImage) setWorkspaceImageReader(void 0);
     };
   }, "ds-bot: deep-view workspace image reader");
   ctx.effect(() => startComputerBridge({
